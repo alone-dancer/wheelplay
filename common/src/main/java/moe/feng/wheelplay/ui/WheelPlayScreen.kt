@@ -22,14 +22,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.shared.R as UiR
 import moe.feng.wheelplay.settings.*
 import moe.feng.wheelplay.ui.theme.WheelPlayTheme
+import com.shilapi.xcertplay.projection.ProjectionSourceIds
 
 internal typealias UiDispatch = (UiAction, String?) -> Unit
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WheelPlayScreen(
     page: String, mode: AaConnection, state: WheelPlayUiState, settings: SettingsViewModel,
@@ -37,9 +40,23 @@ internal fun WheelPlayScreen(
 ) {
     WheelPlayTheme {
         val savedPages = rememberSaveableStateHolder()
+        val sourcePage = SourcePage.entries.find { it.id == page }
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            topBar = {
+                if (sourcePage != null) TopAppBar(
+                    title = {
+                        Text(sourcePage.name(), modifier = Modifier.semantics { heading() })
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = { dispatch(UiAction.NAVIGATE, "phone") },
+                            modifier = Modifier.testTag("source:back")) {
+                            Icon(painterResource(R.drawable.ic_settings_back), stringResource(UiR.string.source_back))
+                        }
+                    },
+                )
+            },
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 NavigationBar {
@@ -58,12 +75,13 @@ internal fun WheelPlayScreen(
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                 savedPages.SaveableStateProvider(page) {
-                    if (page == "settings") SettingsRoute(settings, settingsActions, dialogs, showDialogs = false) {}
-                    else PageContent(page) {
+                    if (page == "settings") SettingsRoute(settings, settingsActions, dialogs, showDialogs = false,
+                        sourceContent = { id -> SourceSettingsContent(id, mode, state.sources, dispatch) }) {}
+                    else PageContent(page, topPadding = if (sourcePage != null) 8.dp else 24.dp) {
                         when (page) {
                             "service" -> HomeScreen(state.home, dispatch)
                             "phone" -> SourceIndex(state.sources, dispatch)
-                            else -> SourcePage.entries.find { it.id == page }?.let { SourceDetail(it, mode, state.sources, dispatch) }
+                            else -> sourcePage?.let { SourceDetail(it, mode, state.sources, dispatch) }
                         }
                     }
                 }
@@ -76,21 +94,21 @@ internal fun WheelPlayScreen(
 }
 
 @Composable
-private fun PageContent(page: String, content: @Composable ColumnScope.() -> Unit) {
+private fun PageContent(page: String, topPadding: Dp = 24.dp, content: @Composable ColumnScope.() -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val gutter = maxOf(if (maxWidth < 360.dp) 16.dp else 24.dp, (maxWidth - 760.dp) / 2)
         Column(Modifier.fillMaxSize().testTag("page:$page").verticalScroll(rememberScrollState())
-            .padding(horizontal = gutter).padding(top = 24.dp, bottom = 32.dp),
+            .padding(horizontal = gutter).padding(top = topPadding, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
     }
 }
 
-@Composable private fun Description(text: String) { Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+@Composable internal fun Description(text: String) { Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant) }
 @Composable private fun Heading(text: String) { Text(text, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() }) }
 @Composable private fun SourcePage.name() = if (title != 0) stringResource(title) else fallback
 
 @Composable
-private fun Action(label: String, action: UiAction, dispatch: UiDispatch, argument: String? = null,
+internal fun Action(label: String, action: UiAction, dispatch: UiDispatch, argument: String? = null,
     primary: Boolean = false, enabled: Boolean = true, tag: String = "action:${action.name}") {
     val modifier = Modifier.testTag(tag).heightIn(min = if (primary) 56.dp else 48.dp)
     if (primary) Button(onClick = { dispatch(action, argument) }, enabled = enabled, modifier = modifier.fillMaxWidth()) { Text(label) }
@@ -99,7 +117,7 @@ private fun Action(label: String, action: UiAction, dispatch: UiDispatch, argume
     }
 }
 
-@Composable private fun CardSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+@Composable internal fun CardSection(title: String, content: @Composable ColumnScope.() -> Unit) {
     Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
         Column(Modifier.fillMaxWidth().padding(if (LocalConfiguration.current.screenWidthDp < 360) 16.dp else 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Heading(title); content()
@@ -107,7 +125,7 @@ private fun Action(label: String, action: UiAction, dispatch: UiDispatch, argume
     }
 }
 
-@Composable private fun Disclosure(title: String, tag: String, content: @Composable ColumnScope.() -> Unit) {
+@Composable internal fun Disclosure(title: String, tag: String, content: @Composable ColumnScope.() -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val expansion = stringResource(if (expanded) UiR.string.ui_expanded else UiR.string.ui_collapsed)
     TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth().testTag(tag).semantics { stateDescription = expansion }) {
@@ -204,13 +222,12 @@ private fun Action(label: String, action: UiAction, dispatch: UiDispatch, argume
 }
 
 @Composable private fun SourceDetail(page: SourcePage, mode: AaConnection, state: SourcesUi, dispatch: UiDispatch) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = { dispatch(UiAction.NAVIGATE, "phone") }, modifier = Modifier.testTag("source:back")) {
-            Icon(painterResource(R.drawable.ic_settings_back), stringResource(UiR.string.source_back))
-        }
-        Text(page.name(), style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-    }
     if (page != SourcePage.CARPLAY) SessionSummary(page, state, dispatch)
+    SourceContent(page, mode, state, dispatch)
+}
+
+/** Shared configuration content; the caller owns the title, return route and scroll position. */
+@Composable private fun SourceContent(page: SourcePage, mode: AaConnection, state: SourcesUi, dispatch: UiDispatch) {
     when (page) {
         SourcePage.CARPLAY -> CarPlayScreen(state, dispatch)
         SourcePage.ANDROID_AUTO -> AndroidAutoScreen(mode, dispatch)
@@ -223,21 +240,29 @@ private fun Action(label: String, action: UiAction, dispatch: UiDispatch, argume
                 Description(stringResource(UiR.string.vnc_hint)); Description(stringResource(UiR.string.vnc_security_hint))
             }
         }
-        SourcePage.DESKTOP -> {
-            Description(stringResource(UiR.string.desktop_hint))
-            Action(state.desktopDisplay, UiAction.DESKTOP_DISPLAY, dispatch)
-            Description(state.desktopStatus)
-            Action(stringResource(UiR.string.desktop_open_shizuku), UiAction.DESKTOP_SHIZUKU, dispatch)
-            Action(stringResource(UiR.string.desktop_authorize), UiAction.DESKTOP_AUTHORIZE, dispatch)
-            Action(stringResource(UiR.string.desktop_choose_app), UiAction.DESKTOP_APP, dispatch)
-            if (state.desktopApp.isNotEmpty()) Description(state.desktopApp)
-            Action(stringResource(UiR.string.desktop_start), UiAction.DESKTOP_START, dispatch, primary = true, enabled = state.desktopEnabled)
-        }
+        SourcePage.DESKTOP -> DesktopSourceSettings(state, dispatch)
         SourcePage.DIAGNOSTICS -> {
             Description(stringResource(UiR.string.projection_demo_hint))
             Action(stringResource(UiR.string.projection_choose_demo), UiAction.DEMO, dispatch)
         }
     }
+}
+
+@Composable private fun SourceSettingsContent(id: String, mode: AaConnection, state: SourcesUi, dispatch: UiDispatch) {
+    if (id.startsWith(ProjectionSourceIds.PLUGIN_PREFIX)) {
+        val plugin = state.plugins.find { it.id == id }
+        if (plugin == null) Description(stringResource(UiR.string.plugin_unavailable))
+        else {
+            plugin.problem?.let { Description(it) }
+            plugin.failure?.let { Description(it) }
+            if (plugin.hasSettings) Action(stringResource(UiR.string.plugin_settings), UiAction.PLUGIN_SETTINGS,
+                dispatch, plugin.id, tag = "plugin:settings:${plugin.packageName}")
+            else Description(stringResource(R.string.settings_source_no_options))
+        }
+        return
+    }
+    val page = SourcePage.entries.find { it.group == id } ?: return
+    SourceContent(page, mode, state, dispatch)
 }
 
 @Composable private fun CarPlayScreen(state: SourcesUi, dispatch: UiDispatch) {

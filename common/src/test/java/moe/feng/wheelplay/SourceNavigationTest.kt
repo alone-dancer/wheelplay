@@ -102,6 +102,85 @@ class SourceNavigationTest : ComposeSettingsTest() {
         assertEquals(DesktopDisplayConfig(), provider.displayConfig()); assertNull(projectionSessions.snapshot())
     }
 
+    @Test fun desktopAdaptiveSwitchUpdatesSharedPreferenceAndSurvivesNavigation() = withActivity { controller ->
+        source("desktop")
+        val adaptive = compose.onNodeWithTag("desktop:adaptive")
+        adaptive.assertIsOn().performScrollTo().performClick()
+        adaptive.assertIsOff()
+        assertFalse(AirPlayPersistence.loadAdaptiveBrowserSize(controller.get()))
+        assertFalse(WebSession.adaptiveBrowserSize)
+        tap("source:back"); tap("source-desktop")
+        adaptive.assertIsOff().performScrollTo().performClick()
+        assertTrue(AirPlayPersistence.loadAdaptiveBrowserSize(controller.get()))
+        assertTrue(WebSession.adaptiveBrowserSize)
+        assertNull(projectionSessions.snapshot())
+    }
+
+    @Test @Config(sdk = [33])
+    fun desktopSystemNavigationSavesWithoutLaunchingAndCanChangeDuringSession() = withActivity { controller ->
+        source("desktop")
+        val provider = projectionSessions.sources().filterIsInstance<AndroidDesktopSource>().single()
+        val navigation = compose.onNodeWithTag("desktop:system-navigation")
+        navigation.assertIsOff().performScrollTo().performClick()
+        navigation.assertIsOn()
+        assertTrue(provider.systemNavigation())
+        assertNull(projectionSessions.snapshot())
+        val active = fakeSession("android-desktop", "desktop-test-connected")
+        try {
+            assertTrue(projectionSessions.adopt(active, setOf(ProjectionResource.DISPLAY))); refresh()
+            navigation.performScrollTo().performClick()
+            assertFalse(provider.systemNavigation())
+            assertSame(active, projectionSessions.snapshot())
+            compose.onNodeWithTag("source:back").assertIsDisplayed().performClick(); tap("source-desktop")
+            navigation.assertIsOff()
+        } finally { projectionSessions.stop().join() }
+    }
+
+    @Test fun legacyDesktopCannotEnableSystemNavigation() = withActivity { _ ->
+        source("desktop")
+        compose.onNodeWithTag("desktop:system-navigation").assertIsOff().assertIsNotEnabled()
+    }
+
+    @Test fun desktopAppPickerSearchesNamesAndPackagesAndRemembersSelectionWithoutLaunching() {
+        val context = RuntimeEnvironment.getApplication()
+        val pm = shadowOf(context.packageManager)
+        val entries = listOf("test.maps" to "地图", "test.music" to "音乐").map { (pkg, label) ->
+            val app = ApplicationInfo().apply { packageName = pkg; enabled = true; nonLocalizedLabel = label }
+            val activity = ActivityInfo().apply { packageName = pkg; name = "$pkg.Main"; applicationInfo = app; enabled = true; exported = true; nonLocalizedLabel = label }
+            pm.installPackage(PackageInfo().apply { packageName = pkg; applicationInfo = app; activities = arrayOf(activity) })
+            ResolveInfo().apply { activityInfo = activity; nonLocalizedLabel = label }
+        }
+        pm.setResolveInfosForIntent(AndroidDesktopSource.launcherIntent(), entries)
+        withActivity { controller ->
+            source("desktop"); action("DESKTOP_APP")
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("desktop:app-count").fetchSemanticsNodes().isNotEmpty() }
+            val search = compose.onNodeWithTag("desktop:app-search")
+            search.performTextReplacement("missing-app")
+            text("没有匹配的应用").assertExists()
+            compose.onNodeWithTag("desktop:app-confirm").assertIsNotEnabled()
+            compose.onNodeWithTag("desktop:app-clear").performClick()
+            compose.onNodeWithTag("desktop:app:test.maps/test.maps.Main").assertExists()
+            search.performTextReplacement("音乐")
+            compose.onNodeWithTag("desktop:app:test.maps/test.maps.Main").assertDoesNotExist()
+            search.performTextReplacement("test.music")
+            compose.onNodeWithTag("desktop:app:test.music/test.music.Main").performClick()
+            search.assertIsNotFocused()
+            val provider = projectionSessions.sources().filterIsInstance<AndroidDesktopSource>().single()
+            assertEquals("", provider.selectedApp())
+            compose.onNodeWithTag("desktop:app:test.music/test.music.Main").assertIsSelected()
+            compose.onNodeWithTag("desktop:app-selection").assertTextContains("已选择：音乐")
+            compose.onNodeWithTag("desktop:app-confirm").performClick()
+            assertEquals("test.music/test.music.Main", provider.selectedApp())
+            assertNull(projectionSessions.snapshot()); assertNull(shadowOf(controller.get()).nextStartedActivity)
+            action("DESKTOP_APP")
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("desktop:app:test.music/test.music.Main").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("desktop:app:test.music/test.music.Main").assertIsSelected()
+            compose.onNodeWithTag("desktop:app-list").performScrollToNode(hasTestTag("desktop:app:test.maps/test.maps.Main"))
+            compose.onNodeWithTag("desktop:app:test.maps/test.maps.Main").performClick()
+            cancel(); assertEquals("test.music/test.music.Main", provider.selectedApp())
+        }
+    }
+
     @Test fun homeStopCancelsPendingAcquisitionBeforeASessionExists() = withActivity { _ ->
         val pending = CompletableFuture<ProjectionSession>()
         val cancelled = java.util.concurrent.CountDownLatch(1)
@@ -189,7 +268,7 @@ class SourceNavigationTest : ComposeSettingsTest() {
             text("ICCOA CarLink test.carlink").performClick()
             val old = WebSession.sourceControl.snapshot()
             action("HOME_SETTINGS")
-            tap("plugin:manage:test.carlink"); tap("plugin:disable:test.carlink"); tap("nav:service")
+            source("plugins"); tap("plugin:manage:test.carlink"); tap("plugin:disable:test.carlink"); tap("nav:service")
             text("切换输入源：CarPlay (iPhone)").assertExists(); assertNull(projectionSessions.snapshot())
             text("默认选择已恢复为 CarPlay").assertExists()
             assertEquals("carplay", WheelPlayPreferences.homeSource(context))
@@ -225,6 +304,59 @@ class SourceNavigationTest : ComposeSettingsTest() {
             text("Nearby devices permission missing").assertExists(); action("HOME_SETTINGS")
             text("Nearby devices permission missing").assertExists(); registry.beginAttempt(plugin); refresh()
             text("Nearby devices permission missing").assertDoesNotExist()
+        } } finally { discoverPlugins(); registry.refresh() }
+    }
+
+    @Test fun settingsRoutesToTheSelectedPluginAndReturnsFromItsExternalSettings() {
+        val context = RuntimeEnvironment.getApplication()
+        installPlugin("test.selected", null)
+        installPlugin("test.other", null)
+        discoverPlugins("test.selected", "test.other")
+        val registry = projectionPlugins(context)
+        registry.refresh()
+        registry.entries().forEach { registry.setEnabled(it, true) }
+        val plugin = registry.entries().single { it.component.packageName == "test.selected" }
+        WheelPlayPreferences.saveHomeSource(context, plugin.id)
+        try { withActivity { controller ->
+            SettingsNavigation.open(controller.get(), "输入源设置", compose)
+            compose.onNodeWithTag("plugin:settings:test.selected").assertExists()
+            compose.onNodeWithTag("plugin:settings:test.other").assertDoesNotExist()
+            tap("plugin:settings:test.selected")
+            val intent = shadowOf(controller.get()).nextStartedActivity
+            assertEquals(ComponentName("test.selected", "test.selected.Settings"), intent.component)
+            assertNotNull(intent.getParcelableExtra<android.os.ResultReceiver>(ProjectionPlugin.EXTRA_SETTINGS_BRIDGE))
+            controller.pause().stop().restart().start().resume()
+            compose.onNodeWithTag("settings:switch-source").assertExists()
+            compose.onNodeWithTag("plugin:settings:test.selected").assertExists()
+            controller.recreate()
+            compose.onNodeWithTag("plugin:settings:test.selected").assertExists()
+            registry.setEnabled(plugin, false)
+            refresh()
+            compose.onNodeWithTag("plugin:settings:test.selected").assertDoesNotExist()
+            compose.onNodeWithTag("category:CARPLAY_DISPLAY").assertExists()
+            text("默认选择已恢复为 CarPlay").assertExists()
+            assertNull(projectionSessions.snapshot())
+        } } finally { discoverPlugins(); registry.refresh() }
+    }
+
+    @Test fun aPluginWithoutSettingsStillHasItsOwnPageAndSourceSwitcher() {
+        val context = RuntimeEnvironment.getApplication()
+        installPlugin("test.nooptions", null, settings = false)
+        discoverPlugins("test.nooptions")
+        val registry = projectionPlugins(context)
+        registry.refresh()
+        val plugin = registry.entries().single()
+        registry.setEnabled(plugin, true)
+        WheelPlayPreferences.saveHomeSource(context, plugin.id)
+        try { withActivity { controller ->
+            SettingsNavigation.open(controller.get(), "输入源设置", compose)
+            text("此输入源暂无可配置项。").assertExists()
+            compose.onNodeWithTag("plugin:settings:test.nooptions").assertDoesNotExist()
+            tap("settings:switch-source")
+            text("VNC").performClick()
+            compose.onNodeWithTag("action:VNC").assertExists()
+            assertNull(shadowOf(controller.get()).nextStartedActivity)
+            assertNull(projectionSessions.snapshot())
         } } finally { discoverPlugins(); registry.refresh() }
     }
 
@@ -306,7 +438,7 @@ class SourceNavigationTest : ComposeSettingsTest() {
                     val first = compose.onNodeWithTag("source-carplay").fetchSemanticsNode().positionInRoot
                     val second = compose.onNodeWithTag("source-android-auto").fetchSemanticsNode().positionInRoot
                     if (width >= 600) assertEquals(first.y, second.y) else assertTrue(second.y > first.y)
-                    for (id in listOf("carplay", "android-auto", "carlife", "vnc", "plugins")) {
+                    for (id in listOf("carplay", "android-auto", "carlife", "vnc", "desktop", "plugins")) {
                         tap("source-$id"); compose.onNodeWithContentDescription(controller.get().getString(UiR.string.source_back)).assertExists()
                         captureSettings(controller.get(), "source-$id-$width-$scale")
                         val texts = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult), useUnmergedTree = true)
@@ -341,7 +473,7 @@ class SourceNavigationTest : ComposeSettingsTest() {
             }
         } finally { RuntimeEnvironment.setQualifiers("zh-rCN-mdpi") }
     }
-    private fun installPlugin(pkg: String, sourceId: String?, api: Int = ProjectionPlugin.API_VERSION) {
+    private fun installPlugin(pkg: String, sourceId: String?, api: Int = ProjectionPlugin.API_VERSION, settings: Boolean = true) {
         val context = RuntimeEnvironment.getApplication()
         val pm = shadowOf(context.packageManager)
         val app = ApplicationInfo().apply { packageName = pkg; uid = 12345; enabled = true }
@@ -354,7 +486,7 @@ class SourceNavigationTest : ComposeSettingsTest() {
                 metaData = Bundle().apply {
                     putInt(ProjectionPlugin.META_API_VERSION, api)
                     putString(ProjectionPlugin.META_SOURCE_ID, sourceId)
-                    putString(ProjectionPlugin.META_SETTINGS_ACTIVITY, ".Settings")
+                    if (settings) putString(ProjectionPlugin.META_SETTINGS_ACTIVITY, ".Settings")
                 }
             })
             activities = arrayOf(ActivityInfo().apply {

@@ -305,9 +305,10 @@ class WheelPlayActivity : AppCompatActivity() {
         pendingAndroidAutoSourceId = savedInstanceState?.getString("pendingAndroidAutoSourceId")
         aaConnection = AaConnection.entries.firstOrNull { it.name == savedInstanceState?.getString("aaConnection") } ?: AaConnection.LOCAL
         awaitingTeslaVpnConsent = savedInstanceState?.getBoolean("awaitingTeslaVpnConsent") ?: false
+        val needsCarPlaySetup = setupError != null && selectedHomeSource().id == ProjectionSourceIds.CARPLAY
         page = savedInstanceState?.getString("page") ?: intent.getStringExtra("page")
-            ?: if (setupError == null) "service" else "settings"
-        if (savedInstanceState == null && page == "settings" && setupError != null) {
+            ?: if (needsCarPlaySetup) "settings" else "service"
+        if (savedInstanceState == null && page == "settings" && needsCarPlaySetup) {
             settingsModel.open(SettingsCategory.AUTHENTICATION)
         }
         createComposeContent()
@@ -325,7 +326,7 @@ class WheelPlayActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    page == "settings" && settingsModel.state.value.category != null -> settingsModel.open(null)
+                    page == "settings" && settingsModel.state.value.category != null -> settingsModel.back()
                     page in sourceDetailPages -> navigate("phone")
                     page != "service" -> navigate("service")
                     else -> moveTaskToBack(true)
@@ -388,7 +389,7 @@ class WheelPlayActivity : AppCompatActivity() {
     private fun navigate(destination: String) {
         val target = normalizedPage(destination)
         if (target == "settings") {
-            settingsModel.open(if (setupError != null) SettingsCategory.AUTHENTICATION else null)
+            settingsModel.open(null)
         }
         page = target
         if (destination == "wireless-recovery") confirmWirelessReset()
@@ -431,7 +432,10 @@ class WheelPlayActivity : AppCompatActivity() {
             UiAction.BROWSER -> openLocalBrowserExperience()
             UiAction.SCAN -> scanPairing()
             UiAction.CHOOSE_HOME -> chooseHomeSource()
-            UiAction.HOME_SETTINGS -> navigate(selectedHomeSource().page.id)
+            UiAction.HOME_SETTINGS -> {
+                settingsModel.open(SettingsCategory.SOURCE)
+                page = "settings"
+            }
             UiAction.HOME_CONNECT -> runCatching { connectSelectedSource() }.onFailure { toast(it.message.orEmpty()) }
             UiAction.HOME_STOP -> {
                 val active = projectionSessions.snapshot()
@@ -484,6 +488,11 @@ class WheelPlayActivity : AppCompatActivity() {
                 }
             }
             UiAction.DESKTOP_DISPLAY -> configureDesktopDisplay()
+            UiAction.DESKTOP_SYSTEM_NAVIGATION -> desktopProvider().configureSystemNavigation(argument.toBoolean())
+            UiAction.DESKTOP_ADAPTIVE -> {
+                settingsModel.toggle(ToggleSetting.ADAPTIVE_SIZE, argument == "true")
+                refreshUiState()
+            }
             UiAction.DESKTOP_SHIZUKU -> openSystem(packageManager.getLaunchIntentForPackage(ShizukuDesktopBackend.PACKAGE)
                 ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
             UiAction.DESKTOP_AUTHORIZE -> runCatching {
@@ -511,6 +520,7 @@ class WheelPlayActivity : AppCompatActivity() {
     private fun refreshUiState() {
         val desktop = desktopProvider()
         val desktopState = desktop.probe()
+        val desktopDependency = desktop.dependencyStatus()
         val state = projectionSessions.stateSnapshot()
         val active = projectionSessions.snapshot()
         val running = projectionSessions.hasSession()
@@ -524,6 +534,18 @@ class WheelPlayActivity : AppCompatActivity() {
                 else -> "connect"
             }, homeFallbackMessage))
         val currentId = state.source?.id?.takeIf { running } ?: if (carPlayRunning) ProjectionSourceIds.CARPLAY else null
+        val currentHomeId = currentId?.let { id ->
+            when {
+                belongsToSource(id, ProjectionSourceIds.ANDROID_AUTO) -> ProjectionSourceIds.ANDROID_AUTO
+                belongsToSource(id, ProjectionSourceIds.VNC) -> ProjectionSourceIds.VNC
+                else -> id
+            }
+        }
+        settingsModel.updateSources(homeSources().map { source ->
+            SettingsInputSource(source.id, source.name, getString(if (source.id == ProjectionSourceIds.CARPLAY)
+                R.string.settings_carplay_summary else source.page.summary))
+        }, selected.id, currentHomeId, if (currentId == null) null else state.source?.displayName ?: "CarPlay",
+            homeFallbackMessage)
         val currentPage = currentId?.let(::sourcePageFor)
         val phase = when {
             running -> state.message(this)
@@ -613,9 +635,15 @@ class WheelPlayActivity : AppCompatActivity() {
                 }, carPlayRunning = carPlayRunning, carPlayEnabled = setupError == null && !WheelPlayBootstrap.importing,
                 phone = selectedPhoneName(), setupError = setupError,
                 hotspotHint = if (carHotspotOff()) getString(UiR.string.hotspot_disabled_hint, AirPlayPersistence.loadManualHotspotSsid(this)) else null,
-                desktopStatus = if (desktop.preparing) getString(UiR.string.desktop_preparing) else (desktopState as? SourceAvailability.Unavailable)?.reason ?: desktop.lastFailure ?: getString(UiR.string.desktop_ready),
+                desktopStatus = if (desktop.preparing) getString(UiR.string.desktop_preparing) else (desktopDependency as? SourceAvailability.Unavailable)?.reason ?: desktop.lastFailure ?: getString(UiR.string.desktop_ready),
                 desktopEnabled = !desktop.preparing && desktopState is SourceAvailability.Ready && active?.descriptor?.id != ProjectionSourceIds.ANDROID_DESKTOP,
-                desktopDisplay = getString(UiR.string.desktop_display_summary, config.width, config.height, config.dpi), desktopApp = desktop.selectedApp(),
+                desktopDisplay = getString(UiR.string.desktop_display_summary, config.width, config.height, config.dpi), desktopApp = desktop.selectedApp(), desktopAppSwitching = desktop.switchingApp(),
+                desktopAdaptive = AirPlayPersistence.loadAdaptiveBrowserSize(this),
+                desktopSystemNavigation = desktop.systemNavigation(),
+                desktopSystemNavigationSupported = DesktopDisplayFlags.supportsSystemDecorations(Build.VERSION.SDK_INT),
+                desktopPermissionReady = desktopDependency is SourceAvailability.Ready,
+                desktopCurrentSize = if (active?.descriptor?.id == ProjectionSourceIds.ANDROID_DESKTOP && WebSession.videoActive)
+                    WebSession.mediaSnapshot().let { getString(UiR.string.desktop_current_size, it.width, it.height) } else null,
             ),
         )
     }
@@ -631,20 +659,27 @@ class WheelPlayActivity : AppCompatActivity() {
     }
 
     private fun refreshSettingsRuntime() {
-        val session = CarPlayBackgroundSession.snapshot()
+        val session = projectionSessions.snapshot()
+        val capabilities = session?.capabilities
+        val carPlay = CarPlayBackgroundSession.snapshot()
         val audioStatus = when {
-            session == null -> getString(UiR.string.ui_current_no_iphone_connected)
-            AirPlayPersistence.loadBrowserAudioPlayback(this) && WebSession.audio.playbackReady && session.sink.isRemoteMediaAvailable() -> getString(UiR.string.ui_current_output_head_unit_browser)
-            AirPlayPersistence.loadBrowserAudioPlayback(this) -> getString(UiR.string.ui_current_output_android_browser_not_ready_or_offline)
+            session == null -> getString(R.string.settings_no_active_source)
+            capabilities?.audioPlayback != true -> getString(R.string.settings_audio_unsupported)
+            !capabilities.browserAudio -> getString(R.string.settings_audio_source_managed)
+            AirPlayPersistence.loadBrowserAudioPlayback(this) && WebSession.audio.playbackReady &&
+                (carPlay == null || carPlay.sink.isRemoteMediaAvailable()) -> getString(UiR.string.ui_current_output_head_unit_browser)
+            AirPlayPersistence.loadBrowserAudioPlayback(this) -> getString(R.string.settings_audio_browser_waiting)
             else -> getString(UiR.string.ui_current_output_android)
         }
         val source = AirPlayPersistence.loadMicrophoneSource(this)
         val microphoneStatus = when {
+            session == null -> getString(R.string.settings_no_active_source)
             source == CarPlayMicrophoneSource.DISABLED -> getString(UiR.string.ui_current_microphone_disabled)
-            session == null -> getString(UiR.string.ui_current_no_iphone_connected)
+            capabilities?.microphone != true -> getString(R.string.settings_microphone_unsupported)
+            source == CarPlayMicrophoneSource.BROWSER && !capabilities.browserMicrophone -> getString(R.string.settings_microphone_source_managed)
             source == CarPlayMicrophoneSource.BROWSER && WebSession.audio.microphoneReady -> getString(UiR.string.ui_input_browser_captured_on_demand)
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED -> getString(UiR.string.ui_android_microphone_permission_is_missing_voice_input_is_unavailable)
-            source == CarPlayMicrophoneSource.BROWSER -> getString(UiR.string.ui_input_android_browser_microphone_not_ready)
+            source == CarPlayMicrophoneSource.BROWSER -> getString(R.string.settings_microphone_browser_waiting)
             else -> getString(UiR.string.ui_input_android_captured_on_demand)
         }
         val compatibility = TeslaHttpCompatibility.status
@@ -674,7 +709,8 @@ class WheelPlayActivity : AppCompatActivity() {
             resetBranding = { includeName -> changeSettings { settingsModel.resetBranding(includeName) }?.let(::toast) },
             command = { command -> changeSettings { settingsCommand(command) }?.let(::toast) },
             renameBrowser = { id, name -> changeSettings { settingsModel.renameBrowser(id, name) }?.let(::toast) },
-            removeBrowser = { id -> changeSettings { settingsModel.removeBrowser(id) }?.let(::toast) }
+            removeBrowser = { id -> changeSettings { settingsModel.removeBrowser(id) }?.let(::toast) },
+            selectSource = { id -> changeSettings { selectHomeSource(id, openSettings = true) }?.let(::toast) },
         )
     }
 
@@ -700,6 +736,7 @@ class WheelPlayActivity : AppCompatActivity() {
 
     private fun settingsCommand(command: SettingsCommand) {
         when (command) {
+            SettingsCommand.REFRESH_INPUT_SOURCES -> projectionPlugins(this).refresh()
             SettingsCommand.SELECT_PHONE -> choosePhone()
             SettingsCommand.HOTSPOT_SETTINGS -> openCarWifiSettings()
             SettingsCommand.REQUEST_ROOT -> configureWeb(getString(UiR.string.ui_root_access_granted)) { RootAccess.request()?.resolve(this).also { TeslaHttpCompatibility.retry() } }
@@ -771,10 +808,20 @@ class WheelPlayActivity : AppCompatActivity() {
         projectionPlugins(this).refresh()
         val sources = homeSources()
         dialogs.choices(getString(UiR.string.home_choose_source), sources.map { it.name }, sources.indexOf(selectedHomeSource())) { index ->
-            homeFallbackMessage = null
-            WheelPlayPreferences.saveHomeSource(this, sources[index].id)
-            refreshUiState()
+            selectHomeSource(sources[index].id)
         }
+    }
+
+    private fun selectHomeSource(id: String, openSettings: Boolean = false) {
+        projectionPlugins(this).refresh()
+        if (homeSources().none { it.id == id }) {
+            refreshUiState()
+            return
+        }
+        homeFallbackMessage = null
+        WheelPlayPreferences.saveHomeSource(this, id)
+        refreshUiState()
+        if (openSettings) settingsModel.open(SettingsCategory.SOURCE)
     }
 
     private fun openLocalBrowserExperience() {
@@ -822,13 +869,24 @@ class WheelPlayActivity : AppCompatActivity() {
     }
 
     private fun chooseDesktopApp() {
-        val apps = packageManager.queryIntentActivities(AndroidDesktopSource.launcherIntent(), 0)
-            .filter { it.activityInfo.isDesktopLaunchable }.distinctBy { it.activityInfo.desktopComponent }
-            .sortedBy { it.loadLabel(packageManager).toString().lowercase() }
-        if (apps.isEmpty()) { toast(getString(UiR.string.desktop_no_apps)); return }
-        dialogs.choices(getString(UiR.string.desktop_choose_app), apps.map { "${it.loadLabel(packageManager)} (${it.activityInfo.packageName})" }) { index ->
-            runCatching { desktopProvider().selectApp(apps[index].activityInfo.desktopComponent.flattenToString()) }
-                .onFailure { toast(getString(UiR.string.desktop_choose_app)) }
+        val selected = desktopProvider().selectedApp()
+        dialogs.desktopApps(getString(UiR.string.desktop_app_picker_title), selected, load = {
+            val collator = java.text.Collator.getInstance()
+            packageManager.queryIntentActivities(AndroidDesktopSource.launcherIntent(), 0)
+                .filter { it.activityInfo.isDesktopLaunchable }.distinctBy { it.activityInfo.desktopComponent }
+                .map { DesktopAppOption(it.activityInfo.desktopComponent.flattenToString(),
+                    it.loadLabel(packageManager).toString(), it.activityInfo.packageName) }
+                .sortedWith(compareBy<DesktopAppOption> { it.component != selected }
+                    .thenComparator { a, b -> collator.compare(a.label, b.label) }.thenBy { it.component })
+        }) { component ->
+            runCatching { desktopProvider().selectApp(component) }
+                .onSuccess { pending -> pending.whenComplete { _, error -> runOnUiThread {
+                    if (!isDestroyed) {
+                        if (error != null) toast(getString(UiR.string.desktop_app_switch_failed))
+                        refreshUiState()
+                    }
+                } } }
+                .onFailure { toast(getString(UiR.string.desktop_app_unavailable)) }
             refreshUiState()
         }
     }
